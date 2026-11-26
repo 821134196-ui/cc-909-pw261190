@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>连接策略热切换实验台 · Broadcast → Partitioned Join</title>
+    <meta
+      name="description"
+      content="带内存预算、数据倾斜样例、Epoch 围栏、稳定结果键和核对报告的交互式连接切换实验。"
+    />
+    <script>
+      (() => {
+        const stored = localStorage.getItem('join-lab-theme');
+        const theme =
+          stored ||
+          (window.matchMedia('(prefers-color-scheme: dark)').matches
+            ? 'dark'
+            : 'light');
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="hero">
+        <div class="hero-copy">
+          <div class="eyebrow">LOCAL ENGINE · ADAPTIVE JOIN · EXACTLY-ONCE LEDGER</div>
+          <h1>广播连接超预算后，如何安全切换到分区连接？</h1>
+          <p>
+            引擎先按估算统计启动 Broadcast Hash Join；当构建端真实占用越过内存预算，
+            在检查点切换到 Partitioned Hash Join。实验会复现“分区已完成、结果可能已发出”的竞态，
+            并用 <strong>Epoch 围栏 + 稳定 result_key + 集合核对</strong> 防止重复。
+          </p>
+        </div>
+        <button
+          id="themeToggle"
+          class="icon-button"
+          type="button"
+          aria-label="切换浅色或深色主题"
+        >
+          <span class="theme-icon" aria-hidden="true">◐</span>
+          <span id="themeLabel">深色</span>
+        </button>
+      </header>
+
+      <section class="control-deck card" aria-label="实验控制">
+        <div class="control memory-control">
+          <div class="control-label-row">
+            <label for="budgetRange">构建端内存上限</label>
+            <output id="budgetOutput" for="budgetRange">16 KiB</output>
+          </div>
+          <input
+            id="budgetRange"
+            type="range"
+            min="13"
+            max="24"
+            step="1"
+            value="16"
+            aria-describedby="budgetHelp"
+          />
+          <div class="range-ticks" aria-hidden="true">
+            <span>13</span><span>16</span><span>20</span><span>24 KiB</span>
+          </div>
+          <p id="budgetHelp" class="control-help">
+            样例构建表固定占用 <strong>19.75 KiB</strong>；预算 ≤19 KiB 触发切换，≥20 KiB 保持广播。检查点允许当前批次短暂越界，重分区后最大构建分区约 5.6 KiB。
+          </p>
+        </div>
+
+        <div class="control">
+          <span class="control-label">倾斜样例</span>
+          <div class="segmented" role="group" aria-label="倾斜样例">
+            <button type="button" data-skew="balanced">均衡</button>
+            <button type="button" data-skew="hot" class="is-selected">热点</button>
+            <button type="button" data-skew="extreme">极端热点</button>
+          </div>
+        </div>
+
+        <div class="control fault-control">
+          <label class="switch-row" for="faultToggle">
+            <span class="control-label">注入重投/迟到</span>
+            <span class="switch">
+              <input id="faultToggle" type="checkbox" checked />
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </span>
+          </label>
+          <p class="control-help">额外注入 4 条重复投递与 3 条旧 Epoch 迟到输出。</p>
+        </div>
+
+        <div class="playback">
+          <button id="runBtn" class="button primary" type="button">
+            <span aria-hidden="true">▶</span><span id="runLabel">自动播放</span>
+          </button>
+          <div class="playback-secondary">
+            <button id="prevBtn" class="button ghost" type="button" aria-label="上一阶段">←</button>
+            <button id="nextBtn" class="button ghost" type="button" aria-label="下一阶段">→</button>
+            <button id="resetBtn" class="button ghost" type="button">重置</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="kpiGrid" class="kpi-grid" aria-label="关键指标"></section>
+
+      <main class="workspace-grid">
+        <aside class="side-column">
+          <nav class="card stage-nav" aria-label="执行阶段">
+            <div class="card-heading compact">
+              <h2>逐阶段骨架</h2>
+              <span id="stepCount" class="pill muted-pill">1/7</span>
+            </div>
+            <div id="stageList" class="stage-list"></div>
+          </nav>
+
+          <section class="card validity-card">
+            <div class="card-heading compact">
+              <h2>切换时，哪些结果有效？</h2>
+            </div>
+            <div class="validity-table-wrap">
+              <table class="validity-table">
+                <thead>
+                  <tr><th>切换时状态</th><th>有效性</th><th>恢复</th></tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="state-dot good"></span>已 ACK / 检查点</td>
+                    <td class="good-text">有效前缀</td>
+                    <td>跳过，不重算</td>
+                  </tr>
+                  <tr>
+                    <td><span class="state-dot warning"></span>完成但未 ACK</td>
+                    <td class="warning-text">待定，不可信前缀</td>
+                    <td>E2 重算，唯一键去重</td>
+                  </tr>
+                  <tr>
+                    <td><span class="state-dot serious"></span>部分产出 / 运行中</td>
+                    <td class="warning-text">待定</td>
+                    <td>Fence 后整段重放</td>
+                  </tr>
+                  <tr>
+                    <td><span class="state-dot critical"></span>Fence 后的 E1 消息</td>
+                    <td class="critical-text">无效</td>
+                    <td>按旧 Epoch 拒绝</td>
+                  </tr>
+                  <tr>
+                    <td><span class="state-dot blue"></span>同 result_key 的副本</td>
+                    <td>一个逻辑结果</td>
+                    <td>唯一约束忽略重复</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </aside>
+
+        <section class="card stage-panel" aria-live="polite">
+          <header class="stage-head">
+            <div>
+              <div id="stageKicker" class="stage-kicker"></div>
+              <h2 id="stageTitle"></h2>
+              <p id="stageCaption" class="stage-caption"></p>
+            </div>
+            <div id="stageStrategy" class="strategy-badge"></div>
+          </header>
+          <div id="skeleton" class="skeleton"></div>
+          <section class="event-log-wrap" aria-label="阶段事件日志">
+            <div class="log-heading">
+              <h3>事件与判定</h3>
+              <span id="eventCount" class="pill muted-pill"></span>
+            </div>
+            <div id="eventLog" class="event-log"></div>
+          </section>
+        </section>
+      </main>
+
+      <section class="analysis-grid">
+        <section class="card chart-card">
+          <div class="card-heading">
+            <div>
+              <h2>分区负载与倾斜样例</h2>
+              <p id="skewSummary" class="card-subtitle"></p>
+            </div>
+            <div class="segmented small" role="group" aria-label="图表指标">
+              <button type="button" data-metric="probe" class="is-selected">探测行</button>
+              <button type="button" data-metric="matches">连接匹配</button>
+            </div>
+          </div>
+          <div class="legend" aria-label="图例">
+            <span class="legend-item"><i class="legend-swatch committed"></i>E1 已提交前缀（跳过）</span>
+            <span class="legend-item"><i class="legend-swatch recompute"></i>E2 重算部分</span>
+            <span class="legend-item"><i class="legend-swatch hot"></i>热点 Key 分区</span>
+          </div>
+          <div id="partitionBars" class="bar-chart"></div>
+          <details class="table-details">
+            <summary>查看分区明细表</summary>
+            <div id="partitionTable"></div>
+          </details>
+        </section>
+
+        <section class="card reconciliation-card">
+          <div class="card-heading">
+            <div>
+              <h2>核对结果</h2>
+              <p class="card-subtitle">独立参考连接 vs 幂等 Sink 中的唯一结果集合</p>
+            </div>
+          </div>
+          <div id="reconciliation"></div>
+        </section>
+      </section>
+
+      <section class="card ledger-card">
+        <div class="card-heading ledger-heading">
+          <div>
+            <h2>输出账本与防重复记录</h2>
+            <p class="card-subtitle">每条物理写入都有 Epoch、来源分区、稳定 result_key 和处置结果。</p>
+          </div>
+          <div id="ledgerFilters" class="segmented small" role="group" aria-label="账本过滤">
+            <button type="button" data-filter="all" class="is-selected">全部</button>
+            <button type="button" data-filter="accepted">已接受</button>
+            <button type="button" data-filter="duplicate">重复拦截</button>
+            <button type="button" data-filter="stale">迟到拒绝</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="ledger-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>result_id / key</th>
+                <th>连接对</th>
+                <th>来源</th>
+                <th>Epoch</th>
+                <th>写入类型</th>
+                <th>处置</th>
+              </tr>
+            </thead>
+            <tbody id="ledgerBody"></tbody>
+          </table>
+        </div>
+        <div class="ledger-footer">
+          <span id="ledgerSummary" class="control-help"></span>
+          <button id="ledgerMore" class="button ghost small" type="button">再显示 30 条</button>
+        </div>
+      </section>
+
+      <section class="protocol-grid">
+        <article class="card protocol-card">
+          <div class="protocol-number">01</div>
+          <h3>稳定结果身份，不把 Epoch 放进主键</h3>
+          <p>
+            结果键由输入行的稳定身份决定：<code>result_key = H(build_id, probe_id)</code>。
+            Epoch 只用于拒绝过期写入，不参与逻辑结果身份。否则重算会被误当成新结果。
+          </p>
+        </article>
+        <article class="card protocol-card">
+          <div class="protocol-number">02</div>
+          <h3>Fence 定义切换边界</h3>
+          <p>
+            切换时将 Sink 的接受 Epoch 提升到 2。Fence 之后到达的 Epoch 1 消息一律拒绝；
+            这能拦住网络延迟、任务僵尸重试和“迟到的重复”。
+          </p>
+        </article>
+        <article class="card protocol-card">
+          <div class="protocol-number">03</div>
+          <h3>只承认持久化检查点</h3>
+          <p>
+            “任务完成”“结果已 emit”都不足以证明输出不会丢。只有收到 ACK 并写入检查点的
+            S0、S1 可作为有效前缀；S2 完成未 ACK 与 S3 部分输出均由 E2 重算。
+          </p>
+        </article>
+        <article class="card protocol-card">
+          <div class="protocol-number">04</div>
+          <h3>用完整集合核对收尾</h3>
+          <p>
+            重算结束后，用未经切换路径实现的参考 Join 生成规范集合，比较计数、缺失键、额外键和排序键校验和。
+            唯一约束负责在线去重，集合核对负责证明没有漏算或多算。
+          </p>
+        </article>
+      </section>
+
+      <section class="card code-card">
+        <div class="card-heading compact"><h2>Sink 写入协议（伪代码）</h2></div>
+        <pre><code>function write(record):
+  if record.epoch &lt; sink.fence_epoch:
+      return REJECT_STALE_EPOCH          // 旧广播尝试的迟到输出
+
+  if unique_key_exists(results, record.result_key):
+      return SUPPRESS_DUPLICATE          // 已提交前缀或重放副本
+
+  insert result with primary key record.result_key
+  return ACCEPTED
+
+// 切换：fence_epoch = 2；S0/S1 checkpoint 跳过；S2..S7 重算</code></pre>
+        <p class="control-help">
+          若结果已经送达不支持幂等的外部系统，仅靠引擎内 Sink 无法撤回；外部消费者也必须以
+          <code>result_key</code> 做唯一约束或去重合并。
+        </p>
+      </section>
+
+      <footer class="page-footer">
+        纯前端确定性模拟 · 无网络请求 · 可运行 <code>npm test</code> 核对引擎不变量
+      </footer>
+    </div>
+
+    <div id="tooltip" class="tooltip" role="tooltip" aria-hidden="true"></div>
+    <script src="./src/engine.js" defer></script>
+    <script src="./src/app.js" defer></script>
+  </body>
+</html>

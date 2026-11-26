@@ -1,0 +1,11 @@
+{
+  "name": "adaptive-join-lab",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Interactive experiment for broadcast-to-partitioned join switching and exactly-once reconciliation.",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "node server.js"
+  }
+}
